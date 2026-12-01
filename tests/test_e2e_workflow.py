@@ -61,11 +61,13 @@ def test_streamlit_apptest_all_pages_and_create_order_flow(
 ) -> None:
     db_file = tmp_path / "apptest_vaaniflow.db"
     monkeypatch.setenv("VAANIFLOW_DB_PATH", str(db_file))
+    monkeypatch.setenv("VAANIFLOW_IGNORE_LOCAL_SECRETS", "1")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     at = AppTest.from_file("streamlit_app.py", default_timeout=20)
     at.run()
     assert not at.exception
+    assert not any("No secrets found" in e.value for e in at.error)
 
     # Verify Dashboard loads without exception
     assert at.session_state["nav_page"] == "Dashboard"
@@ -115,6 +117,7 @@ def test_streamlit_apptest_industry_switch_and_inventory_exception_fix(
 ) -> None:
     db_file = tmp_path / "apptest_vaaniflow_ind.db"
     monkeypatch.setenv("VAANIFLOW_DB_PATH", str(db_file))
+    monkeypatch.setenv("VAANIFLOW_IGNORE_LOCAL_SECRETS", "1")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     at = AppTest.from_file("streamlit_app.py", default_timeout=20)

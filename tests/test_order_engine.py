@@ -9,6 +9,7 @@ from app.models import AIExtractionResult, ExtractedOrderItem, ExtractedOrderPay
 from app.order_engine import (
     build_draft_from_extraction,
     parse_text_deterministically,
+    suggest_alternative_skus,
     validate_draft_order,
 )
 from app.seed_data import SAMPLE_SCENARIOS
@@ -67,6 +68,10 @@ def test_insufficient_inventory_flagged_without_silent_mutation(temp_db: Databas
     assert len(draft.items) == 1
     assert draft.items[0].quantity == 100  # Never silently reduced!
     assert "insufficient_stock" in draft.items[0].issues
+
+    # Verify in-stock same-category alternative suggestion
+    alts = suggest_alternative_skus(draft.items[0], products)
+    assert any(a["sku"] == "FMCG-017" for a in alts)
 
 
 def test_ambiguous_customer_and_ambiguous_unknown_invalid_unit_edge_cases(temp_db: DatabaseManager) -> None:

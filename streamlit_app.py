@@ -1,4 +1,4 @@
-"""VaaniFlow AI — Multilingual Voice & Text Order Automation for Distributors.
+"""VaaniFlow AI — Enterprise Multilingual Voice & Text Order Automation.
 
 Streamlit Community Cloud entry point: `streamlit run streamlit_app.py`
 """
@@ -6,7 +6,6 @@ Streamlit Community Cloud entry point: `streamlit run streamlit_app.py`
 from __future__ import annotations
 
 import datetime as dt
-import uuid
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -17,6 +16,7 @@ import streamlit as st
 from app.ai_service import (
     extract_order_from_audio,
     extract_order_from_text_with_gemini,
+    generate_operations_brief,
     validate_audio_upload,
 )
 from app.config import (
@@ -28,12 +28,14 @@ from app.config import (
     get_default_tax_rate,
     get_gemini_model,
     is_gemini_configured,
+    is_valid_api_key_value,
 )
 from app.database import DatabaseError, DatabaseManager, InsufficientInventoryError
 from app.models import DraftLineItem, DraftOrder
 from app.order_engine import (
     build_draft_from_extraction,
     parse_text_deterministically,
+    suggest_alternative_skus,
     validate_draft_order,
 )
 from app.seed_data import SAMPLE_SCENARIOS
@@ -43,9 +45,10 @@ from app.ui_components import (
     inject_custom_css,
     order_receipt_to_csv,
     orders_list_to_csv,
-    render_demo_banner,
+    render_agentic_pipeline,
+    render_demo_footer,
     render_kpi_row,
-    render_workflow_stepper,
+    render_top_command_bar,
 )
 
 PAGES = [
@@ -57,9 +60,17 @@ PAGES = [
     "Demo & Help",
 ]
 
+_QUICK_CHIP_LABELS = {
+    "sample_fmcg": "FMCG Order",
+    "sample_agri": "Agri Inputs",
+    "sample_hardware": "Hardware & Cable",
+    "sample_food": "Restaurant Supply",
+    "sample_inventory_exception": "Stock Alert (100u)",
+}
+
 st.set_page_config(
-    page_title="VaaniFlow AI | Distributor Order Automation",
-    page_icon="VF",
+    page_title="VaaniFlow AI | Order Intelligence",
+    page_icon="🎙️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -84,12 +95,14 @@ def _init_session_state(industries: list[dict[str, Any]]) -> None:
         "saved_receipt": None,
         "last_extraction_notice": None,
         "last_extraction_error": None,
+        "ai_ops_brief": None,
+        "ai_ops_brief_model": None,
+        "_session_gemini_api_key": "",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
 
-    # Apply deferred updates cleanly before widgets render
     if "pending_nav_page" in st.session_state:
         st.session_state["nav_page"] = st.session_state.pop("pending_nav_page")
     if "pending_industry_id" in st.session_state:
@@ -98,41 +111,83 @@ def _init_session_state(industries: list[dict[str, Any]]) -> None:
         st.session_state["order_text_input"] = st.session_state.pop("pending_order_text")
 
 
-def _queue_sample_scenario(scenario: dict[str, str], auto_parse: bool, db: DatabaseManager) -> None:
-    """Load sample scenario safely across industry and navigate to Create Order."""
-    st.session_state["pending_industry_id"] = scenario["industry_id"]
+def _run_text_extraction(
+    *,
+    raw_text: str,
+    industry_id: str,
+    industry_name: str,
+    customers: list[dict[str, Any]],
+    products: list[dict[str, Any]],
+    prefer_gemini: bool,
+    source: str,
+) -> None:
+    """Execute text extraction via Gemini AI (when enabled) or Deterministic Demo Parser."""
+    if prefer_gemini and is_gemini_configured():
+        res = extract_order_from_text_with_gemini(
+            order_text=raw_text,
+            industry_name=industry_name,
+            customers=customers,
+            products=products,
+        )
+        if not res.success:
+            # Graceful fallback note only for transient outage/rate-limit if user wants, or surface cleanly
+            st.session_state["last_extraction_error"] = res.error_message
+            return
+        mode_msg = f"Gemini Agentic AI ({res.model_used})"
+    else:
+        res = parse_text_deterministically(
+            order_text=raw_text,
+            customers=customers,
+            products=products,
+        )
+        if not res.success:
+            st.session_state["last_extraction_error"] = res.error_message
+            return
+        mode_msg = "Deterministic Demo Parser (offline rule-based)"
+
+    draft = build_draft_from_extraction(
+        result=res,
+        industry_id=industry_id,
+        source=source,
+        raw_input_text=raw_text,
+        customers=customers,
+        products=products,
+        tax_rate=get_default_tax_rate(),
+    )
+    st.session_state["current_draft"] = draft
+    st.session_state["last_extraction_error"] = None
+    st.session_state["last_extraction_notice"] = f"Extracted via {mode_msg}."
+
+
+def _queue_sample_scenario(
+    scenario: dict[str, str],
+    auto_parse: bool,
+    db: DatabaseManager,
+    industries_map: dict[str, dict[str, Any]],
+    use_ai_if_ready: bool = True,
+) -> None:
+    ind_id = scenario["industry_id"]
+    st.session_state["pending_industry_id"] = ind_id
     st.session_state["pending_nav_page"] = "Create Order"
     st.session_state["pending_order_text"] = scenario["text"]
     st.session_state["saved_receipt"] = None
     st.session_state["last_extraction_error"] = None
 
     if auto_parse:
-        customers = db.list_customers(industry_id=scenario["industry_id"])
-        products = db.list_products(industry_id=scenario["industry_id"])
-        result = parse_text_deterministically(
-            order_text=scenario["text"],
+        customers = db.list_customers(industry_id=ind_id)
+        products = db.list_products(industry_id=ind_id)
+        _run_text_extraction(
+            raw_text=scenario["text"],
+            industry_id=ind_id,
+            industry_name=industries_map[ind_id]["name"],
             customers=customers,
             products=products,
+            prefer_gemini=use_ai_if_ready and is_gemini_configured(),
+            source="sample",
         )
-        if result.success and result.payload is not None:
-            draft = build_draft_from_extraction(
-                result=result,
-                industry_id=scenario["industry_id"],
-                source="sample",
-                raw_input_text=scenario["text"],
-                customers=customers,
-                products=products,
-                tax_rate=get_default_tax_rate(),
-            )
-            st.session_state["current_draft"] = draft
-            st.session_state["last_extraction_notice"] = (
-                f"Loaded sample '{scenario['title']}' and extracted with Deterministic Demo Parser (rule-based, non-LLM)."
-            )
-        else:
-            st.session_state["current_draft"] = None
     else:
         st.session_state["current_draft"] = None
-        st.session_state["last_extraction_notice"] = f"Loaded sample prompt: {scenario['title']}"
+        st.session_state["last_extraction_notice"] = f"Loaded prompt: {scenario['title']}"
 
 
 def _render_sidebar(industries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -140,73 +195,79 @@ def _render_sidebar(industries: list[dict[str, Any]]) -> dict[str, Any]:
     ind_ids = list(ind_map.keys())
 
     with st.sidebar:
-        st.markdown(f"### {APP_NAME}")
+        st.markdown(f"## {APP_NAME}")
         st.caption(APP_TAGLINE)
         st.divider()
 
         st.radio(
-            "Navigation",
+            "Workspace",
             options=PAGES,
             key="nav_page",
             label_visibility="collapsed",
         )
 
         st.divider()
-        st.markdown("**Distributor Vertical**")
         selected_ind = st.selectbox(
-            "Select Industry",
+            "Industry Vertical",
             options=ind_ids,
             format_func=lambda x: ind_map[x]["name"],
             key="selected_industry_id",
         )
-        st.caption(ind_map[selected_ind]["description"])
 
         st.divider()
         gemini_ready = is_gemini_configured()
         if gemini_ready:
-            st.success(f"Voice AI Ready (`{get_gemini_model()}`)")
+            st.success(f"Agentic AI Ready · `{get_gemini_model()}`")
         else:
-            st.warning("Voice AI Offline — GEMINI_API_KEY not set")
-            st.caption("Text Order & 7 Demo Scenarios work offline with the Deterministic Demo Parser.")
+            st.warning("Voice AI Offline · API Key Missing")
 
-        st.divider()
-        st.info(DEMO_DISCLAIMER)
+        with st.expander("API Key Settings (Session)", expanded=False):
+            key_input = st.text_input(
+                "Gemini API Key",
+                value=st.session_state.get("_session_gemini_api_key", ""),
+                type="password",
+                placeholder="Paste key for this session",
+                help="Stored only in browser session memory; never written to disk or Git.",
+                key="_sidebar_key_widget",
+            )
+            if key_input != st.session_state.get("_session_gemini_api_key", ""):
+                if not key_input.strip():
+                    st.session_state["_session_gemini_api_key"] = ""
+                    st.rerun()
+                elif is_valid_api_key_value(key_input):
+                    st.session_state["_session_gemini_api_key"] = key_input.strip()
+                    st.rerun()
+                else:
+                    st.caption("Key format looks invalid.")
+
+        st.caption(DEMO_DISCLAIMER)
 
     return ind_map[selected_ind]
 
 
-def _render_header(title: str, subtitle: str, industry_name: str) -> None:
-    render_demo_banner(context_label=industry_name)
-    st.markdown(
-        f"""
-        <div class="vf-header-card">
-            <h1 class="vf-brand-title">{title}</h1>
-            <p class="vf-brand-tagline">{subtitle}</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
 # =============================================================================
-# PAGE A: DASHBOARD
+# PAGE A: DASHBOARD (VISUAL COMMAND CENTER)
 # =============================================================================
 def _page_dashboard(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
-    _render_header(
-        "Operations Dashboard",
-        "Live distributor order metrics, inventory alerts, and product velocity backed by SQLite.",
-        current_ind["name"],
+    ai_online = is_gemini_configured()
+    render_top_command_bar(
+        title="Operations Command Center",
+        subtitle="Real-time order automation telemetry and agentic fulfillment intelligence.",
+        industry_name=current_ind["name"],
+        ai_online=ai_online,
+        model_name=get_gemini_model(),
     )
 
-    scope_col, action_col = st.columns([3, 1])
-    with scope_col:
+    top_l, top_r = st.columns([3, 1])
+    with top_l:
         scope_choice = st.radio(
-            "Dashboard Scope",
-            options=["All Industries", f"Current Industry ({current_ind['name']})"],
+            "Scope",
+            options=["All Industries", f"{current_ind['name']}"],
             horizontal=True,
+            label_visibility="collapsed",
         )
-    with action_col:
-        if st.button("Create New Order", type="primary", use_container_width=True):
+    with top_r:
+        if st.button("New Voice / Text Order", type="primary", use_container_width=True):
             st.session_state["pending_nav_page"] = "Create Order"
             st.rerun()
 
@@ -215,13 +276,61 @@ def _page_dashboard(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
 
     render_kpi_row(
         [
-            ("Orders Created", str(snap["orders_created"]), "Saved in SQLite"),
+            ("Orders Created", str(snap["orders_created"]), "Persisted in SQLite"),
             ("Today's Orders", str(snap["todays_orders"]), dt.date.today().isoformat()),
             ("Total Order Value", format_currency(snap["total_order_value"]), "Excl. cancelled"),
-            ("Products in Catalogue", str(snap["products_in_catalogue"]), "Active SKUs"),
-            ("Pending Orders", str(snap["pending_orders"]), "Draft / Confirmed / Processing"),
+            ("Active SKUs", str(snap["products_in_catalogue"]), "In catalogue"),
+            ("Pending Orders", str(snap["pending_orders"]), "Awaiting delivery"),
         ]
     )
+
+    # Interactive Agentic Operations Copilot
+    st.write("")
+    with st.container(border=True):
+        cp_1, cp_2, cp_3 = st.columns([3.2, 1.1, 1.1])
+        with cp_1:
+            ask_q = st.text_input(
+                "Ask VaaniFlow Copilot",
+                placeholder="Ask about pending orders, stockout risks, or top SKUs...",
+                label_visibility="collapsed",
+                key="dashboard_copilot_q",
+            )
+        with cp_2:
+            run_ask = st.button(
+                "Ask AI Copilot",
+                use_container_width=True,
+                disabled=not ai_online,
+                key="dashboard_ask_btn",
+            )
+        with cp_3:
+            run_brief = st.button(
+                "AI Ops Brief",
+                type="primary" if ai_online else "secondary",
+                use_container_width=True,
+                disabled=not ai_online,
+                key="dashboard_brief_btn",
+            )
+
+        if not ai_online:
+            st.caption("Connect GEMINI_API_KEY in `.streamlit/secrets.toml` or Sidebar Settings to enable live AI Copilot briefs.")
+        elif run_ask or run_brief:
+            with st.spinner("Analyzing SQLite telemetry with Gemini..."):
+                ok, brief_text, used_model = generate_operations_brief(
+                    snapshot=snap,
+                    scope_label=scope_choice,
+                    question=ask_q if run_ask and ask_q.strip() else None,
+                )
+            if ok:
+                st.session_state["ai_ops_brief"] = brief_text
+                st.session_state["ai_ops_brief_model"] = used_model
+            else:
+                st.warning(brief_text)
+
+        if st.session_state.get("ai_ops_brief"):
+            st.markdown(
+                f'<div class="vf-copilot-box"><strong>Agentic Operations Brief ({st.session_state.get("ai_ops_brief_model")})</strong><br/>{st.session_state["ai_ops_brief"]}</div>',
+                unsafe_allow_html=True,
+            )
 
     st.write("")
     c1, c2 = st.columns([3, 2])
@@ -229,30 +338,30 @@ def _page_dashboard(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
         st.subheader("Daily Order Activity")
         daily_df = pd.DataFrame(snap["daily_activity"])
         if daily_df.empty:
-            st.info("No saved orders yet for this scope.")
+            st.info("No saved orders yet.")
         else:
             fig_daily = px.bar(
                 daily_df,
                 x="order_date",
                 y="order_value",
                 text="order_count",
-                labels={"order_date": "Date", "order_value": "Order Value (INR)", "order_count": "Orders"},
+                labels={"order_date": "Date", "order_value": "Value (INR)", "order_count": "Orders"},
                 color_discrete_sequence=["#0D9488"],
             )
-            fig_daily.update_traces(texttemplate="%{text} orders", textposition="outside")
+            fig_daily.update_traces(texttemplate="%{text}", textposition="outside")
             fig_daily.update_layout(
-                margin=dict(l=10, r=10, t=25, b=10),
-                height=310,
+                margin=dict(l=8, r=8, t=18, b=8),
+                height=290,
                 plot_bgcolor="#FFFFFF",
                 paper_bgcolor="#FFFFFF",
             )
             st.plotly_chart(fig_daily, use_container_width=True)
 
     with c2:
-        st.subheader("Order Status Summary")
+        st.subheader("Order Status Mix")
         status_df = pd.DataFrame(snap["status_summary"])
         if status_df.empty:
-            st.info("No order status data available.")
+            st.info("No order status data.")
         else:
             color_map = {
                 "Delivered": "#0D9488",
@@ -265,13 +374,13 @@ def _page_dashboard(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
                 status_df,
                 names="status",
                 values="order_count",
-                hole=0.48,
+                hole=0.52,
                 color="status",
                 color_discrete_map=color_map,
             )
             fig_status.update_layout(
-                margin=dict(l=10, r=10, t=20, b=10),
-                height=310,
+                margin=dict(l=8, r=8, t=18, b=8),
+                height=290,
                 paper_bgcolor="#FFFFFF",
             )
             st.plotly_chart(fig_status, use_container_width=True)
@@ -281,20 +390,20 @@ def _page_dashboard(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
         st.subheader("Top Ordered Products")
         top_df = pd.DataFrame(snap["top_products"])
         if top_df.empty:
-            st.info("No line items ordered yet.")
+            st.info("No ordered items yet.")
         else:
-            top_df["short_name"] = top_df["product_name"].str.slice(0, 34)
+            top_df["short_name"] = top_df["product_name"].str.slice(0, 32)
             fig_top = px.bar(
                 top_df.sort_values("total_qty", ascending=True),
                 x="total_qty",
                 y="short_name",
                 orientation="h",
-                labels={"total_qty": "Units Ordered", "short_name": "Product"},
+                labels={"total_qty": "Qty", "short_name": ""},
                 color_discrete_sequence=["#0284C7"],
             )
             fig_top.update_layout(
-                margin=dict(l=10, r=10, t=20, b=10),
-                height=300,
+                margin=dict(l=8, r=8, t=12, b=8),
+                height=270,
                 plot_bgcolor="#FFFFFF",
                 paper_bgcolor="#FFFFFF",
             )
@@ -304,47 +413,51 @@ def _page_dashboard(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
         st.subheader("Inventory Alerts")
         alerts_df = pd.DataFrame(snap["inventory_alerts"])
         if alerts_df.empty:
-            st.success("All products are above reorder thresholds.")
+            st.success("All inventory healthy.")
         else:
-            display_alerts = alerts_df[
-                ["sku", "name", "industry_name", "available_qty", "reorder_threshold", "alert_level"]
-            ].rename(
-                columns={
-                    "sku": "SKU",
-                    "name": "Product",
-                    "industry_name": "Industry",
-                    "available_qty": "Available",
-                    "reorder_threshold": "Reorder At",
-                    "alert_level": "Alert",
-                }
+            st.dataframe(
+                alerts_df[["sku", "name", "available_qty", "reorder_threshold", "alert_level"]].rename(
+                    columns={
+                        "sku": "SKU",
+                        "name": "Product",
+                        "available_qty": "Stock",
+                        "reorder_threshold": "Min",
+                        "alert_level": "Alert",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+                height=270,
             )
-            st.dataframe(display_alerts, use_container_width=True, hide_index=True, height=300)
 
     st.subheader("Recent Orders")
     recent_df = pd.DataFrame(snap["recent_orders"])
     if recent_df.empty:
-        st.info("No orders saved yet. Use Create Order to record or type a new order.")
+        st.info("No saved orders yet.")
     else:
         recent_df["grand_total_fmt"] = recent_df["grand_total"].apply(format_currency)
-        display_recent = recent_df[
-            ["order_number", "created_at", "customer_name", "industry_name", "item_count", "grand_total_fmt", "source", "status"]
-        ].rename(
-            columns={
-                "order_number": "Order ID",
-                "created_at": "Created At",
-                "customer_name": "Customer",
-                "industry_name": "Industry",
-                "item_count": "Items",
-                "grand_total_fmt": "Total",
-                "source": "Source",
-                "status": "Status",
-            }
+        st.dataframe(
+            recent_df[
+                ["order_number", "created_at", "customer_name", "industry_name", "item_count", "grand_total_fmt", "source", "status"]
+            ].rename(
+                columns={
+                    "order_number": "Order ID",
+                    "created_at": "Timestamp",
+                    "customer_name": "Customer",
+                    "industry_name": "Industry",
+                    "item_count": "Items",
+                    "grand_total_fmt": "Total",
+                    "source": "Source",
+                    "status": "Status",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
         )
-        st.dataframe(display_recent, use_container_width=True, hide_index=True)
 
 
 # =============================================================================
-# PAGE B: CREATE ORDER (CORE WORKFLOW)
+# PAGE B: CREATE ORDER (CLEAN AGENTIC WORKFLOW)
 # =============================================================================
 def _handle_draft_review_and_confirm(
     db: DatabaseManager,
@@ -354,13 +467,11 @@ def _handle_draft_review_and_confirm(
 ) -> None:
     draft: DraftOrder = st.session_state["current_draft"]
 
-    # Guard if user changed industry in sidebar while reviewing a different industry's draft
     if draft.industry_id != current_ind["industry_id"]:
         st.warning(
-            f"Current draft belongs to industry '{draft.industry_id}', while sidebar is set to '{current_ind['name']}'. "
-            "Switch back or discard the draft to start in the new industry."
+            f"Draft belongs to '{draft.industry_id}' while vertical is '{current_ind['name']}'."
         )
-        if st.button("Discard Draft for Previous Industry"):
+        if st.button("Clear Draft for Previous Vertical"):
             st.session_state["current_draft"] = None
             st.rerun()
         return
@@ -368,33 +479,27 @@ def _handle_draft_review_and_confirm(
     draft = validate_draft_order(draft, customers, products)
     st.session_state["current_draft"] = draft
 
-    # Metadata bar
-    meta_cols = st.columns(4)
-    meta_cols[0].info(f"Mode: **{draft.extraction_mode.replace('_', ' ').title()}**")
-    meta_cols[1].info(f"Source: **{draft.source.upper()}**")
-    meta_cols[2].info(f"Language: **{draft.detected_language or 'Not detected'}**")
-    meta_cols[3].info(f"Draft Ref: **{draft.draft_id[:8]}**")
+    # Concise extraction badge strip
+    b1, b2, b3, b4 = st.columns(4)
+    b1.metric("Extraction Engine", draft.extraction_mode.replace("_", " ").title())
+    b2.metric("Channel", draft.source.upper())
+    b3.metric("Language", draft.detected_language or "English")
+    b4.metric("Guardrail Status", "Valid" if draft.is_confirmable else f"{len(draft.blocking_errors)} Check(s)")
 
-    if draft.transcript:
-        with st.expander("Extracted Transcript / Original Input", expanded=draft.source == "voice"):
-            st.write(draft.transcript)
+    if draft.transcript and draft.source == "voice":
+        st.info(f"**Spoken Transcript:** {draft.transcript}")
 
-    st.subheader("Step 4: Review & Correct Order Draft")
-
-    # 1. Customer & Delivery Section
+    # 1. Customer & Delivery Row
     cust_by_id = {c["customer_id"]: c for c in customers}
     cust_options: list[Optional[str]] = [None] + [c["customer_id"] for c in customers]
 
     if draft.customer_resolution_status == "ambiguous":
         cand_names = [cust_by_id[cid]["business_name"] for cid in draft.customer_candidates if cid in cust_by_id]
-        st.warning(
-            f"Ambiguous customer '{draft.raw_customer_name}' matched multiple accounts: {', '.join(cand_names)}. "
-            "Select the exact customer below."
-        )
+        st.warning(f"Ambiguous customer '{draft.raw_customer_name}' -> choose one: {', '.join(cand_names)}")
         cand_cols = st.columns(min(len(draft.customer_candidates), 4))
         for col, cid in zip(cand_cols, draft.customer_candidates[:4]):
             if cid in cust_by_id and col.button(
-                f"Use: {cust_by_id[cid]['business_name']}", key=f"pick_cust_{draft.draft_id}_{cid}"
+                f"Select {cust_by_id[cid]['business_name']}", key=f"pick_cust_{draft.draft_id}_{cid}"
             ):
                 draft.matched_customer_id = cid
                 st.session_state[f"cust_sel_{draft.draft_id}"] = cid
@@ -402,52 +507,41 @@ def _handle_draft_review_and_confirm(
                 st.rerun()
     elif draft.customer_resolution_status in ("unmatched", "missing"):
         msg = (
-            f"Customer '{draft.raw_customer_name}' was not found in {current_ind['name']}."
+            f"Customer '{draft.raw_customer_name}' not found in {current_ind['name']}."
             if draft.raw_customer_name
-            else "No customer detected in input."
+            else "No customer specified."
         )
-        st.error(f"{msg} Please select a customer from the catalogue.")
+        st.error(f"{msg} Pick a customer below.")
 
     c_col1, c_col2, c_col3 = st.columns([2, 1, 1])
     with c_col1:
-        sel_index = 0
-        if draft.matched_customer_id in cust_options:
-            sel_index = cust_options.index(draft.matched_customer_id)
+        sel_index = cust_options.index(draft.matched_customer_id) if draft.matched_customer_id in cust_options else 0
         chosen_cust_id = st.selectbox(
             "Customer *",
             options=cust_options,
             index=sel_index,
             format_func=lambda cid: "-- Select Customer --"
             if cid is None
-            else f"{cust_by_id[cid]['business_name']} ({cust_by_id[cid]['city']} • {cust_by_id[cid]['customer_type']})",
+            else f"{cust_by_id[cid]['business_name']} ({cust_by_id[cid]['city']})",
             key=f"cust_sel_{draft.draft_id}",
         )
         draft.matched_customer_id = chosen_cust_id
 
     with c_col2:
-        chosen_date = st.date_input(
-            "Delivery Date",
-            value=draft.delivery_date,
-            key=f"deliv_date_{draft.draft_id}",
-        )
+        chosen_date = st.date_input("Delivery Date", value=draft.delivery_date, key=f"deliv_date_{draft.draft_id}")
         if isinstance(chosen_date, dt.date):
             draft.delivery_date = chosen_date
 
     with c_col3:
         tax_options = [Decimal("0.00"), Decimal("0.05"), Decimal("0.12"), Decimal("0.18")]
-        tax_idx = 1
-        for i, rate in enumerate(tax_options):
-            if abs(rate - Decimal(str(draft.tax_rate))) < Decimal("0.001"):
-                tax_idx = i
-                break
-        chosen_tax = st.selectbox(
-            "Demo Tax Rate",
+        tax_idx = next((i for i, r in enumerate(tax_options) if abs(r - Decimal(str(draft.tax_rate))) < Decimal("0.001")), 1)
+        draft.tax_rate = st.selectbox(
+            "Demo Tax",
             options=tax_options,
             index=tax_idx,
-            format_func=lambda r: f"{float(r) * 100:.0f}% Demo GST",
+            format_func=lambda r: f"{float(r) * 100:.0f}% GST",
             key=f"tax_sel_{draft.draft_id}",
         )
-        draft.tax_rate = chosen_tax
 
     d_col1, d_col2 = st.columns(2)
     with d_col1:
@@ -458,20 +552,19 @@ def _handle_draft_review_and_confirm(
         )
     with d_col2:
         draft.additional_notes = st.text_input(
-            "Additional Notes",
+            "Notes",
             value=draft.additional_notes,
             key=f"add_notes_{draft.draft_id}",
         )
 
-    # 2. Line Items Validation & Correction
-    st.markdown("#### Order Line Items")
+    # 2. Line Items Editor
+    st.markdown("#### Validated Order Lines")
     prod_by_sku = {p["sku"]: p for p in products}
     all_skus = [p["sku"] for p in products]
 
     remove_line_id: Optional[str] = None
     for idx, line in enumerate(draft.items, start=1):
         with st.container(border=True):
-            # Ordered dropdown options: put candidate SKUs first when ambiguous
             ordered_skus: list[Optional[str]] = [None]
             seen_skus: set[str] = set()
             for cand in line.candidate_skus:
@@ -483,54 +576,41 @@ def _handle_draft_review_and_confirm(
                     ordered_skus.append(s)
                     seen_skus.add(s)
 
-            header_cols = st.columns([4, 2, 1])
-            with header_cols[0]:
-                st.markdown(
-                    f"**Line {idx}** · Extracted phrase: `{line.raw_product_text or 'Manual entry'}`"
-                    + (f" *(requested unit: {line.requested_unit})*" if line.requested_unit else "")
-                )
-            with header_cols[1]:
-                if not line.issues:
-                    st.markdown('<span class="vf-pill vf-pill-ok">Ready</span>', unsafe_allow_html=True)
-                else:
-                    st.markdown(
-                        f'<span class="vf-pill vf-pill-err">Needs Review ({len(line.issues)})</span>',
-                        unsafe_allow_html=True,
-                    )
-            with header_cols[2]:
+            hdr1, hdr2, hdr3 = st.columns([4.5, 1.5, 1])
+            with hdr1:
+                st.markdown(f"**#{idx}** · `{line.raw_product_text or 'Manual'}`")
+            with hdr2:
+                pill = '<span class="vf-pill vf-pill-ok">Verified</span>' if not line.issues else '<span class="vf-pill vf-pill-err">Action Needed</span>'
+                st.markdown(pill, unsafe_allow_html=True)
+            with hdr3:
                 if st.button("Remove", key=f"rm_{draft.draft_id}_{line.line_id}", use_container_width=True):
                     remove_line_id = line.line_id
 
-            sku_idx = 0
-            if line.matched_sku in ordered_skus:
-                sku_idx = ordered_skus.index(line.matched_sku)
-
-            lcols = st.columns([3.5, 1.3, 1.2, 1.3, 1.4])
+            sku_idx = ordered_skus.index(line.matched_sku) if line.matched_sku in ordered_skus else 0
+            lcols = st.columns([3.6, 1.2, 1.1, 1.2, 1.3])
             with lcols[0]:
                 def _fmt_sku(sku_val: Optional[str], cands: list[str] = line.candidate_skus) -> str:
                     if sku_val is None:
-                        return "-- Select Product SKU --"
+                        return "-- Select SKU --"
                     p = prod_by_sku[sku_val]
-                    prefix = "[Suggested] " if sku_val in cands else ""
+                    prefix = "* " if sku_val in cands else ""
                     return f"{prefix}{p['sku']} — {p['name']} ({format_currency(p['unit_price'])}/{p['unit']}, Stock: {p['available_qty']})"
 
                 new_sku = st.selectbox(
-                    "Catalogue Product",
+                    "SKU",
                     options=ordered_skus,
                     index=sku_idx,
                     format_func=_fmt_sku,
                     key=f"sku_{draft.draft_id}_{line.line_id}",
                 )
                 line.matched_sku = new_sku
-                if new_sku and new_sku in prod_by_sku:
-                    # Keep requested_unit synced if user manually picked a replacement SKU from unknown/ambiguous state
-                    if line.requested_unit is None:
-                        line.requested_unit = prod_by_sku[new_sku]["unit"]
+                if new_sku and new_sku in prod_by_sku and line.requested_unit is None:
+                    line.requested_unit = prod_by_sku[new_sku]["unit"]
 
             with lcols[1]:
                 init_qty = int(line.quantity) if line.quantity is not None and line.quantity > 0 else 0
                 new_qty = st.number_input(
-                    "Quantity",
+                    "Qty",
                     min_value=0,
                     max_value=100000,
                     value=init_qty,
@@ -542,68 +622,70 @@ def _handle_draft_review_and_confirm(
                     line.raw_quantity = 0
 
             with lcols[2]:
-                st.text_input(
-                    "Unit",
-                    value=line.catalogue_unit or (line.requested_unit or "-"),
-                    disabled=True,
-                    key=f"unit_disp_{draft.draft_id}_{line.line_id}",
-                )
-
+                st.text_input("Unit", value=line.catalogue_unit or (line.requested_unit or "-"), disabled=True, key=f"unit_disp_{draft.draft_id}_{line.line_id}")
             with lcols[3]:
-                st.text_input(
-                    "Unit Price",
-                    value=format_currency(line.unit_price) if line.matched_sku else "-",
-                    disabled=True,
-                    key=f"price_disp_{draft.draft_id}_{line.line_id}",
-                )
-
+                st.text_input("Rate", value=format_currency(line.unit_price) if line.matched_sku else "-", disabled=True, key=f"price_disp_{draft.draft_id}_{line.line_id}")
             with lcols[4]:
-                st.text_input(
-                    "Available Stock",
-                    value=f"{line.available_qty} {line.catalogue_unit}" if line.matched_sku else "-",
-                    disabled=True,
-                    key=f"stock_disp_{draft.draft_id}_{line.line_id}",
-                )
+                st.text_input("Stock", value=f"{line.available_qty}" if line.matched_sku else "-", disabled=True, key=f"stock_disp_{draft.draft_id}_{line.line_id}")
 
-            # Re-validate after edits to compute fresh issues & totals
             line_validated = validate_draft_order(draft, customers, products).items[idx - 1]
             if line_validated.issue_messages:
                 for msg in line_validated.issue_messages:
                     st.error(msg)
 
-                fix_cols = st.columns(3)
+                fix_cols = st.columns(4)
+                col_cursor = 0
                 if "insufficient_stock" in line_validated.issues and line_validated.available_qty > 0:
-                    if fix_cols[0].button(
+                    if fix_cols[col_cursor].button(
                         f"Use Available ({line_validated.available_qty})",
                         key=f"fix_stock_{draft.draft_id}_{line.line_id}",
+                        use_container_width=True,
                     ):
                         line.quantity = line_validated.available_qty
                         st.session_state.pop(f"qty_{draft.draft_id}_{line.line_id}", None)
                         st.session_state["current_draft"] = validate_draft_order(draft, customers, products)
                         st.rerun()
+                    col_cursor += 1
 
                 if "unit_mismatch" in line_validated.issues and line_validated.catalogue_unit:
-                    if fix_cols[1].button(
-                        f"Align Unit to {line_validated.catalogue_unit}",
+                    if fix_cols[col_cursor].button(
+                        f"Align Unit ({line_validated.catalogue_unit})",
                         key=f"fix_unit_{draft.draft_id}_{line.line_id}",
+                        use_container_width=True,
                     ):
                         line.requested_unit = line_validated.catalogue_unit
                         st.session_state["current_draft"] = validate_draft_order(draft, customers, products)
                         st.rerun()
+                    col_cursor += 1
+
+                if "insufficient_stock" in line_validated.issues or "out_of_stock" in line_validated.issues:
+                    alts = suggest_alternative_skus(line_validated, products, limit=2)
+                    for alt in alts:
+                        if col_cursor < 4:
+                            if fix_cols[col_cursor].button(
+                                f"Swap: {alt['sku']} ({alt['available_qty']} avail)",
+                                key=f"alt_{draft.draft_id}_{line.line_id}_{alt['sku']}",
+                                use_container_width=True,
+                            ):
+                                line.matched_sku = alt["sku"]
+                                line.requested_unit = alt["unit"]
+                                st.session_state.pop(f"sku_{draft.draft_id}_{line.line_id}", None)
+                                st.session_state["current_draft"] = validate_draft_order(draft, customers, products)
+                                st.rerun()
+                            col_cursor += 1
 
     if remove_line_id is not None:
         draft.items = [it for it in draft.items if it.line_id != remove_line_id]
         st.session_state["current_draft"] = validate_draft_order(draft, customers, products)
         st.rerun()
 
-    # Add manual line item
-    with st.expander("Add Another Product from Catalogue"):
+    with st.expander("+ Add Catalogue SKU"):
         add_c1, add_c2, add_c3 = st.columns([3, 1, 1])
         with add_c1:
             add_sku = st.selectbox(
-                "Choose SKU to add",
+                "Choose SKU",
                 options=all_skus,
-                format_func=lambda s: f"{s} — {prod_by_sku[s]['name']} ({format_currency(prod_by_sku[s]['unit_price'])}/{prod_by_sku[s]['unit']}, Stock: {prod_by_sku[s]['available_qty']})",
+                format_func=lambda s: f"{s} — {prod_by_sku[s]['name']} (Stock: {prod_by_sku[s]['available_qty']})",
                 key=f"add_sku_{draft.draft_id}",
             )
         with add_c2:
@@ -611,7 +693,7 @@ def _handle_draft_review_and_confirm(
         with add_c3:
             st.write("")
             st.write("")
-            if st.button("Add Line Item", key=f"add_btn_{draft.draft_id}", use_container_width=True):
+            if st.button("Add Line", key=f"add_btn_{draft.draft_id}", use_container_width=True):
                 prod = prod_by_sku[add_sku]
                 draft.items.append(
                     DraftLineItem(
@@ -625,22 +707,19 @@ def _handle_draft_review_and_confirm(
                 st.session_state["current_draft"] = validate_draft_order(draft, customers, products)
                 st.rerun()
 
-    # Recompute authoritative draft totals
     draft = validate_draft_order(draft, customers, products)
     st.session_state["current_draft"] = draft
 
     st.divider()
-    st.subheader("Step 5: Order Summary & Confirmation")
-
-    sum_col, act_col = st.columns([1.4, 1.6])
+    sum_col, act_col = st.columns([1.3, 1.7])
     with sum_col:
         st.markdown(
             f"""
             <div class="vf-kpi-card">
-                <div class="vf-kpi-label">Financial Summary (Decimal-Safe INR)</div>
-                <p style="margin:0.4rem 0;">Subtotal: <strong>{format_currency(draft.subtotal)}</strong></p>
-                <p style="margin:0.4rem 0;">Demo Tax ({float(draft.tax_rate) * 100:.0f}%): <strong>{format_currency(draft.tax_amount)}</strong></p>
-                <hr style="margin:0.5rem 0; border:none; border-top:1px solid #E2E8F0;" />
+                <div class="vf-kpi-label">Order Summary</div>
+                <p style="margin:0.35rem 0;">Subtotal: <strong>{format_currency(draft.subtotal)}</strong></p>
+                <p style="margin:0.35rem 0;">Demo Tax ({float(draft.tax_rate) * 100:.0f}%): <strong>{format_currency(draft.tax_amount)}</strong></p>
+                <hr style="margin:0.45rem 0; border:none; border-top:1px solid #E2E8F0;" />
                 <div class="vf-kpi-value">Grand Total: {format_currency(draft.grand_total)}</div>
             </div>
             """,
@@ -652,12 +731,12 @@ def _handle_draft_review_and_confirm(
             for w in draft.warnings:
                 st.warning(w)
         if draft.blocking_errors:
-            st.error("Resolve all validation issues above before confirming this order:")
+            st.error("Resolve flagged checks before confirming:")
             for err in draft.blocking_errors:
                 st.markdown(f"- {err}")
 
         confirm_checked = st.checkbox(
-            "Confirm order accuracy (customer, SKUs, quantities, and delivery details verified).",
+            "I confirm customer, SKUs, quantities, and delivery details are accurate.",
             key=f"confirm_chk_{draft.draft_id}",
             disabled=not draft.is_confirmable,
         )
@@ -673,11 +752,7 @@ def _handle_draft_review_and_confirm(
                     additional_notes=draft_obj.additional_notes,
                     source=draft_obj.source,
                     items=[
-                        {
-                            "sku": it.matched_sku,
-                            "quantity": it.quantity,
-                            "notes": it.notes or "",
-                        }
+                        {"sku": it.matched_sku, "quantity": it.quantity, "notes": it.notes or ""}
                         for it in draft_obj.items
                     ],
                     tax_rate=draft_obj.tax_rate,
@@ -687,12 +762,12 @@ def _handle_draft_review_and_confirm(
                 st.session_state["current_draft"] = None
                 st.session_state["last_extraction_error"] = None
                 st.session_state["last_extraction_notice"] = (
-                    "Order confirmed and saved to SQLite!"
+                    "Order confirmed and persisted to SQLite."
                     if created_new
-                    else "Order was already confirmed (duplicate submission prevented)."
+                    else "Duplicate click prevented; showing saved order."
                 )
             except (InsufficientInventoryError, DatabaseError) as err:
-                st.session_state["last_extraction_error"] = f"Could not save order: {err}"
+                st.session_state["last_extraction_error"] = f"Save error: {err}"
 
         def _discard_draft_callback() -> None:
             st.session_state["current_draft"] = None
@@ -720,13 +795,13 @@ def _handle_draft_review_and_confirm(
 
 
 def _render_saved_receipt(order: dict[str, Any]) -> None:
-    st.success(f"Order **{order['order_number']}** saved to SQLite and demo inventory updated.")
+    st.success(f"Order **{order['order_number']}** saved to SQLite and stock updated.")
     with st.container(border=True):
-        st.markdown(f"### Order Confirmation Receipt — `{order['order_number']}`")
+        st.markdown(f"### Confirmed Order Receipt — `{order['order_number']}`")
         r1, r2, r3, r4 = st.columns(4)
         r1.metric("Customer", order["customer_name"])
         r2.metric("Industry", order.get("industry_name", order["industry_id"]))
-        r3.metric("Delivery Date", order["delivery_date"])
+        r3.metric("Delivery", order["delivery_date"])
         r4.metric("Grand Total", format_currency(order["grand_total"]))
 
         items_df = pd.DataFrame(order["items"])
@@ -740,21 +815,13 @@ def _render_saved_receipt(order: dict[str, Any]) -> None:
                         "product_name": "Product",
                         "unit": "Unit",
                         "quantity": "Qty",
-                        "unit_price": "Unit Price",
-                        "line_total": "Line Total",
+                        "unit_price": "Rate",
+                        "line_total": "Total",
                     }
                 ),
                 use_container_width=True,
                 hide_index=True,
             )
-
-        st.caption(
-            f"Subtotal: {format_currency(order['subtotal'])} · "
-            f"Demo Tax ({float(order['tax_rate']) * 100:.0f}%): {format_currency(order['tax_amount'])} · "
-            f"Source: {order['source']} · Saved at {order['created_at']}"
-        )
-        if order.get("delivery_instructions"):
-            st.info(f"Delivery Instructions: {order['delivery_instructions']}")
 
         dl1, dl2, dl3 = st.columns(3)
         with dl1:
@@ -767,76 +834,62 @@ def _render_saved_receipt(order: dict[str, Any]) -> None:
                 type="primary",
             )
         with dl2:
-            with st.expander("Printable Dispatch Slip"):
+            with st.expander("Dispatch Slip"):
                 st.code(format_printable_receipt_text(order), language="text")
         with dl3:
-            if st.button("Create Another Order", use_container_width=True):
+            if st.button("New Order", use_container_width=True):
                 st.session_state["saved_receipt"] = None
                 st.session_state["pending_order_text"] = ""
                 st.rerun()
 
 
-def _page_create_order(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
-    _render_header(
-        "Create Order",
-        "Speak or type a distributor order in English, Telugu, or Hindi — extract, validate, review, and confirm.",
-        current_ind["name"],
+def _page_create_order(
+    db: DatabaseManager, current_ind: dict[str, Any], industries_map: dict[str, dict[str, Any]]
+) -> None:
+    ai_online = is_gemini_configured()
+    render_top_command_bar(
+        title="Agentic Order Intake",
+        subtitle="Speak or type orders in English, Telugu, or Hindi — validate and confirm in seconds.",
+        industry_name=current_ind["name"],
+        ai_online=ai_online,
+        model_name=get_gemini_model(),
     )
 
     if st.session_state.get("saved_receipt") is not None:
-        render_workflow_stepper(5)
+        render_agentic_pipeline(3, get_gemini_model() if ai_online else "Rule Parser")
         _render_saved_receipt(st.session_state["saved_receipt"])
         return
 
     draft = st.session_state.get("current_draft")
-    if draft is None:
-        active_step = 0
-    elif not draft.is_confirmable:
-        active_step = 3
-    else:
-        active_step = 4
-    render_workflow_stepper(active_step)
+    active_stage = 0 if draft is None else (2 if not draft.is_confirmable else 3)
+    render_agentic_pipeline(active_stage, get_gemini_model() if ai_online else "Rule Parser")
 
     if st.session_state.get("last_extraction_notice"):
         st.info(st.session_state["last_extraction_notice"])
     if st.session_state.get("last_extraction_error"):
         st.error(st.session_state["last_extraction_error"])
 
-    # Try a Demo Quick Bar
-    with st.expander("Try a Demo — One-Click Sample Order Scenarios (No API Key Required)", expanded=draft is None):
-        st.caption(
-            "Select any scenario to automatically load its industry, populate the order prompt, and run deterministic extraction."
-        )
-        sc_cols = st.columns(2)
-        for idx, sc in enumerate(SAMPLE_SCENARIOS):
-            with sc_cols[idx % 2]:
-                with st.container(border=True):
-                    st.markdown(f"**{sc['title']}** `{sc['badge']}`")
-                    st.caption(sc["description"])
-                    st.code(sc["text"], language=None)
-                    b1, b2 = st.columns(2)
-                    if b1.button("Load Text", key=f"load_sc_{sc['id']}", use_container_width=True):
-                        _queue_sample_scenario(sc, auto_parse=False, db=db)
-                        st.rerun()
-                    if b2.button("Load & Extract", key=f"run_sc_{sc['id']}", type="primary", use_container_width=True):
-                        _queue_sample_scenario(sc, auto_parse=True, db=db)
-                        st.rerun()
+    # Clean 1-row quick-launch demo chips (compact, zero text wall!)
+    st.caption("Quick Scenarios (1-click load & extract):")
+    core_scenarios = [sc for sc in SAMPLE_SCENARIOS if sc["id"] in _QUICK_CHIP_LABELS]
+    chip_cols = st.columns(len(core_scenarios))
+    for col, sc in zip(chip_cols, core_scenarios):
+        with col:
+            if st.button(_QUICK_CHIP_LABELS[sc["id"]], key=f"run_sc_{sc['id']}", use_container_width=True):
+                _queue_sample_scenario(sc, auto_parse=True, db=db, industries_map=industries_map)
+                st.rerun()
 
     customers = db.list_customers(industry_id=current_ind["industry_id"])
     products = db.list_products(industry_id=current_ind["industry_id"])
-    gemini_ready = is_gemini_configured()
 
-    tab_voice, tab_text = st.tabs(["Mode A: Voice Order (Microphone)", "Mode B: Text Order"])
+    tab_voice, tab_text = st.tabs(["Voice Order (Microphone)", "Text Order"])
 
     with tab_voice:
-        st.markdown(
-            f"**Supported Demo Languages:** {', '.join(SUPPORTED_DEMO_LANGUAGES)} "
-            "(also handles code-mixed Hinglish/Tenglish and other languages understood by Gemini)."
-        )
+        st.caption(f"Demo Languages: {', '.join(SUPPORTED_DEMO_LANGUAGES)} & code-mixed speech.")
         audio_file = st.audio_input(
             "Record customer voice order",
             key="voice_order_recorder",
-            help="Grant browser microphone permission, speak the customer name, items, quantities, and delivery notes, then stop.",
+            help="Grant mic permission, speak customer + items + delivery instructions, then stop.",
         )
 
         if audio_file is not None:
@@ -847,31 +900,20 @@ def _page_create_order(db: DatabaseManager, current_ind: dict[str, Any]) -> None
             if not ok_audio:
                 st.error(audio_err)
             else:
-                st.caption(f"Recorded audio ready: {len(audio_bytes) / 1024:.1f} KB ({clean_mime})")
+                st.caption(f"Clip ready: {len(audio_bytes) / 1024:.1f} KB ({clean_mime})")
 
-        if not gemini_ready:
+        if not ai_online:
             st.warning("Voice AI is unavailable until an API key is configured.")
-            with st.expander("How to enable Voice AI with Google Gemini"):
-                st.markdown(
-                    """
-                    1. Create a Gemini API key in Google AI Studio.
-                    2. Add it to `.streamlit/secrets.toml` (local) or Streamlit Community Cloud Secrets:
-                       ```toml
-                       GEMINI_API_KEY = "replace-with-your-own-key"
-                       GEMINI_MODEL = "gemini-2.5-flash"
-                       ```
-                    3. Restart the app. Until then, use **Mode B: Text Order** or **Try a Demo** above.
-                    """
-                )
+            st.caption("Configure `GEMINI_API_KEY` in `.streamlit/secrets.toml` or Sidebar Settings.")
         else:
             if st.button(
-                "Transcribe & Extract Voice Order (Gemini AI)",
+                "Transcribe & Extract Order (Gemini AI)",
                 type="primary",
                 disabled=audio_file is None,
                 key="process_voice_btn",
             ):
                 assert audio_file is not None
-                with st.spinner("Processing multilingual audio order with Gemini AI..."):
+                with st.spinner("Processing voice order with Gemini AI..."):
                     res = extract_order_from_audio(
                         audio_bytes=audio_file.getvalue(),
                         mime_type=getattr(audio_file, "type", "audio/wav"),
@@ -880,7 +922,7 @@ def _page_create_order(db: DatabaseManager, current_ind: dict[str, Any]) -> None
                         products=products,
                     )
                 if res.success and res.payload is not None:
-                    new_draft = build_draft_from_extraction(
+                    st.session_state["current_draft"] = build_draft_from_extraction(
                         result=res,
                         industry_id=current_ind["industry_id"],
                         source="voice",
@@ -889,11 +931,8 @@ def _page_create_order(db: DatabaseManager, current_ind: dict[str, Any]) -> None
                         products=products,
                         tax_rate=get_default_tax_rate(),
                     )
-                    st.session_state["current_draft"] = new_draft
                     st.session_state["last_extraction_error"] = None
-                    st.session_state["last_extraction_notice"] = (
-                        f"Voice order extracted via Gemini ({res.model_used}). Review items below before confirming."
-                    )
+                    st.session_state["last_extraction_notice"] = f"Voice order extracted via {res.model_used}."
                     st.rerun()
                 else:
                     st.session_state["last_extraction_error"] = res.error_message
@@ -901,65 +940,38 @@ def _page_create_order(db: DatabaseManager, current_ind: dict[str, Any]) -> None
 
     with tab_text:
         st.text_area(
-            "Enter informal customer order (English, Hindi/Hinglish, or Telugu/Tenglish)",
-            height=130,
+            "Order Message",
+            height=110,
             key="order_text_input",
-            placeholder="Example: Create an order for Lakshmi Stores: 10 cartons of cooking oil, 5 boxes of biscuits and 12 detergent packs. Deliver tomorrow morning.",
+            label_visibility="collapsed",
+            placeholder="Example: Order 10 cartons of cooking oil and 5 boxes of biscuits for Lakshmi Stores. Deliver tomorrow morning.",
         )
 
-        if gemini_ready:
-            parser_choice = st.radio(
-                "Extraction Engine",
-                options=["Gemini AI (LLM)", "Deterministic Demo Parser (Rule-based)"],
-                horizontal=True,
-                key="text_parser_mode",
-            )
-        else:
-            parser_choice = "Deterministic Demo Parser (Rule-based)"
-            st.caption(
-                "Running **Deterministic Demo Parser** (rule-based NLP, non-LLM) because `GEMINI_API_KEY` is not set."
-            )
-
-        if st.button("Extract & Validate Order", type="primary", key="extract_text_btn"):
-            raw_text = st.session_state.get("order_text_input", "")
-            if parser_choice.startswith("Gemini AI") and gemini_ready:
-                with st.spinner("Extracting structured order with Gemini AI..."):
-                    res = extract_order_from_text_with_gemini(
-                        order_text=raw_text,
+        act_c1, act_c2 = st.columns([2, 1])
+        with act_c2:
+            if ai_online:
+                parser_choice = st.selectbox(
+                    "Engine",
+                    options=["Gemini AI (LLM)", "Deterministic Fallback"],
+                    label_visibility="collapsed",
+                    key="text_parser_mode",
+                )
+            else:
+                parser_choice = "Deterministic Fallback"
+                st.caption("Mode: Offline Rule Parser")
+        with act_c1:
+            if st.button("Extract & Validate Order", type="primary", use_container_width=True, key="extract_text_btn"):
+                raw_text = st.session_state.get("order_text_input", "")
+                with st.spinner("Extracting structured order..."):
+                    _run_text_extraction(
+                        raw_text=raw_text,
+                        industry_id=current_ind["industry_id"],
                         industry_name=current_ind["name"],
                         customers=customers,
                         products=products,
+                        prefer_gemini=parser_choice.startswith("Gemini AI"),
+                        source="text",
                     )
-            else:
-                res = parse_text_deterministically(
-                    order_text=raw_text,
-                    customers=customers,
-                    products=products,
-                )
-
-            if res.success and res.payload is not None:
-                new_draft = build_draft_from_extraction(
-                    result=res,
-                    industry_id=current_ind["industry_id"],
-                    source="text",
-                    raw_input_text=raw_text,
-                    customers=customers,
-                    products=products,
-                    tax_rate=get_default_tax_rate(),
-                )
-                st.session_state["current_draft"] = new_draft
-                st.session_state["last_extraction_error"] = None
-                mode_label = (
-                    f"Gemini AI ({res.model_used})"
-                    if res.mode == "gemini_text"
-                    else "Deterministic Demo Parser (rule-based, non-LLM)"
-                )
-                st.session_state["last_extraction_notice"] = (
-                    f"Order extracted using {mode_label}. Review & validate items below."
-                )
-                st.rerun()
-            else:
-                st.session_state["last_extraction_error"] = res.error_message
                 st.rerun()
 
     if st.session_state.get("current_draft") is not None:
@@ -971,38 +983,40 @@ def _page_create_order(db: DatabaseManager, current_ind: dict[str, Any]) -> None
 # PAGE C: ORDERS MANAGEMENT
 # =============================================================================
 def _page_orders(db: DatabaseManager, industries: list[dict[str, Any]], current_ind: dict[str, Any]) -> None:
-    _render_header(
-        "Orders",
-        "Inspect saved orders, update fulfillment statuses, export CSV receipts, and manage demo data.",
-        current_ind["name"],
+    render_top_command_bar(
+        title="Orders",
+        subtitle="Filter orders, inspect line items, update fulfillment status, and export CSV receipts.",
+        industry_name=current_ind["name"],
+        ai_online=is_gemini_configured(),
+        model_name=get_gemini_model(),
     )
 
     ind_map = {ind["industry_id"]: ind["name"] for ind in industries}
     f1, f2, f3, f4 = st.columns(4)
     with f1:
         ind_filter = st.selectbox(
-            "Industry Filter",
+            "Industry",
             options=["all", *ind_map.keys()],
             format_func=lambda x: "All Industries" if x == "all" else ind_map[x],
         )
     with f2:
-        status_filter = st.selectbox("Status Filter", options=["All", *ORDER_STATUSES])
+        status_filter = st.selectbox("Status", options=["All", *ORDER_STATUSES])
     with f3:
         cust_list = db.list_customers(industry_id=ind_filter)
         cust_map = {c["customer_id"]: c["business_name"] for c in cust_list}
         cust_filter = st.selectbox(
-            "Customer Filter",
+            "Customer",
             options=["All", *cust_map.keys()],
             format_func=lambda x: "All Customers" if x == "All" else cust_map[x],
         )
     with f4:
-        search_q = st.text_input("Search Orders", placeholder="Order ID, customer, SKU...")
+        search_q = st.text_input("Search", placeholder="Order ID, customer, SKU...")
 
-    d1, d2 = st.columns(2)
+    d1, d2, d3 = st.columns([1.2, 1.2, 1])
     with d1:
-        date_from = st.date_input("Created From", value=dt.date.today() - dt.timedelta(days=30))
+        date_from = st.date_input("From", value=dt.date.today() - dt.timedelta(days=30))
     with d2:
-        date_to = st.date_input("Created To", value=dt.date.today() + dt.timedelta(days=1))
+        date_to = st.date_input("To", value=dt.date.today() + dt.timedelta(days=1))
 
     orders = db.list_orders(
         industry_id=ind_filter,
@@ -1013,11 +1027,11 @@ def _page_orders(db: DatabaseManager, industries: list[dict[str, Any]], current_
         search=search_q,
     )
 
-    top_c1, top_c2 = st.columns([3, 1])
-    top_c1.markdown(f"**{len(orders)} orders matched**")
-    with top_c2:
+    with d3:
+        st.write("")
+        st.write("")
         st.download_button(
-            "Download Orders CSV",
+            f"Export CSV ({len(orders)})",
             data=orders_list_to_csv(orders),
             file_name="vaaniflow_orders.csv",
             mime="text/csv",
@@ -1026,29 +1040,20 @@ def _page_orders(db: DatabaseManager, industries: list[dict[str, Any]], current_
         )
 
     if not orders:
-        st.info("No orders match the selected filters.")
+        st.info("No orders match these filters.")
     else:
         df = pd.DataFrame(orders)
         df["grand_total_fmt"] = df["grand_total"].apply(format_currency)
         st.dataframe(
             df[
-                [
-                    "order_number",
-                    "created_at",
-                    "customer_name",
-                    "industry_name",
-                    "item_count",
-                    "grand_total_fmt",
-                    "source",
-                    "status",
-                ]
+                ["order_number", "created_at", "customer_name", "industry_name", "item_count", "grand_total_fmt", "source", "status"]
             ].rename(
                 columns={
                     "order_number": "Order ID",
-                    "created_at": "Date / Time",
+                    "created_at": "Timestamp",
                     "customer_name": "Customer",
                     "industry_name": "Industry",
-                    "item_count": "Line Items",
+                    "item_count": "Items",
                     "grand_total_fmt": "Total",
                     "source": "Source",
                     "status": "Status",
@@ -1058,10 +1063,9 @@ def _page_orders(db: DatabaseManager, industries: list[dict[str, Any]], current_
             hide_index=True,
         )
 
-        st.divider()
-        st.subheader("Order Detail & Status Update")
+        st.subheader("Inspect & Update Order")
         selected_order_no = st.selectbox(
-            "Select Order to Inspect",
+            "Select Order",
             options=[o["order_number"] for o in orders],
             format_func=lambda num: next(
                 f"{o['order_number']} — {o['customer_name']} ({o['status']}, {format_currency(o['grand_total'])})"
@@ -1071,12 +1075,6 @@ def _page_orders(db: DatabaseManager, industries: list[dict[str, Any]], current_
         )
         detail = db.get_order_detail(selected_order_no)
         if detail:
-            det_c1, det_c2, det_c3, det_c4 = st.columns(4)
-            det_c1.metric("Order ID", detail["order_number"])
-            det_c2.metric("Customer", detail["customer_name"])
-            det_c3.metric("Total", format_currency(detail["grand_total"]))
-            det_c4.metric("Current Status", detail["status"])
-
             items_df = pd.DataFrame(detail["items"])
             if not items_df.empty:
                 items_df["unit_price"] = items_df["unit_price"].apply(format_currency)
@@ -1087,15 +1085,10 @@ def _page_orders(db: DatabaseManager, industries: list[dict[str, Any]], current_
                     hide_index=True,
                 )
 
-            st.caption(
-                f"Delivery Date: {detail['delivery_date']} · Instructions: {detail.get('delivery_instructions') or 'None'} · "
-                f"Notes: {detail.get('additional_notes') or 'None'}"
-            )
-
             u1, u2, u3 = st.columns([2, 1, 1])
             with u1:
                 new_status = st.selectbox(
-                    "Update Order Status",
+                    "Status",
                     options=list(ORDER_STATUSES),
                     index=list(ORDER_STATUSES).index(detail["status"]),
                     key=f"status_sel_{detail['order_number']}",
@@ -1103,33 +1096,28 @@ def _page_orders(db: DatabaseManager, industries: list[dict[str, Any]], current_
             with u2:
                 st.write("")
                 st.write("")
-                if st.button("Save Status", key=f"save_status_{detail['order_number']}", type="primary", use_container_width=True):
+                if st.button("Update Status", key=f"save_status_{detail['order_number']}", type="primary", use_container_width=True):
                     db.update_order_status(detail["order_number"], new_status)
-                    st.success(f"Updated {detail['order_number']} to {new_status}.")
+                    st.success(f"{detail['order_number']} -> {new_status}")
                     st.rerun()
             with u3:
                 st.write("")
                 st.write("")
                 st.download_button(
-                    "Download Receipt CSV",
+                    "Receipt CSV",
                     data=order_receipt_to_csv(detail),
                     file_name=f"{detail['order_number']}.csv",
                     mime="text/csv",
                     use_container_width=True,
                 )
 
-    st.divider()
-    with st.expander("Danger Zone — Reset Demo Data"):
-        st.warning(
-            "Resetting demo data restores default seed orders, customers, and catalogue stock levels. "
-            "Any custom orders created in this session will be deleted."
-        )
-        confirm_reset = st.checkbox("I confirm I want to reset all SQLite data back to initial demo defaults.")
-        if st.button("Reset Demo Data", disabled=not confirm_reset, type="secondary"):
+    with st.expander("Reset Demo Data"):
+        confirm_reset = st.checkbox("Confirm resetting all custom orders and restoring default demo stock.")
+        if st.button("Reset Demo Data", disabled=not confirm_reset):
             db.reset_demo_data()
             st.session_state["current_draft"] = None
             st.session_state["saved_receipt"] = None
-            st.success("Demo database reset to default synthetic dataset.")
+            st.success("Demo dataset restored.")
             st.rerun()
 
 
@@ -1137,10 +1125,12 @@ def _page_orders(db: DatabaseManager, industries: list[dict[str, Any]], current_
 # PAGE D: PRODUCT CATALOGUE
 # =============================================================================
 def _page_catalogue(db: DatabaseManager, industries: list[dict[str, Any]], current_ind: dict[str, Any]) -> None:
-    _render_header(
-        "Product Catalogue",
-        "Searchable multi-industry SKU master with real-time demo inventory and stock status.",
-        current_ind["name"],
+    render_top_command_bar(
+        title="Product Catalogue",
+        subtitle="Multi-industry SKU master with live inventory thresholds.",
+        industry_name=current_ind["name"],
+        ai_online=is_gemini_configured(),
+        model_name=get_gemini_model(),
     )
 
     ind_map = {ind["industry_id"]: ind["name"] for ind in industries}
@@ -1159,7 +1149,7 @@ def _page_catalogue(db: DatabaseManager, industries: list[dict[str, Any]], curre
     with c3:
         stock_filter = st.selectbox("Stock Status", options=["All", "In stock", "Low stock", "Out of stock"])
     with c4:
-        search_q = st.text_input("Search SKU / Product", placeholder="Search name, SKU, alias...")
+        search_q = st.text_input("Search", placeholder="SKU, product, alias...")
 
     products = db.list_products(
         industry_id=ind_filter,
@@ -1173,33 +1163,23 @@ def _page_catalogue(db: DatabaseManager, industries: list[dict[str, Any]], curre
     out_cnt = sum(1 for p in products if p["stock_status"] == "Out of stock")
     render_kpi_row(
         [
-            ("Displayed SKUs", str(len(products)), "Matching filters"),
-            ("In Stock", str(in_cnt), "Healthy inventory"),
-            ("Low Stock", str(low_cnt), "At/below reorder point"),
-            ("Out of Stock", str(out_cnt), "Zero available"),
+            ("SKUs Shown", str(len(products)), "Matching filters"),
+            ("In Stock", str(in_cnt), "Healthy"),
+            ("Low Stock", str(low_cnt), "Reorder alert"),
+            ("Out of Stock", str(out_cnt), "Zero stock"),
         ]
     )
 
     st.write("")
     if not products:
-        st.info("No catalogue products match the selected filters.")
+        st.info("No products match.")
         return
 
     df = pd.DataFrame(products)
     df["price_fmt"] = df["unit_price"].apply(format_currency)
     st.dataframe(
         df[
-            [
-                "sku",
-                "name",
-                "industry_name",
-                "category",
-                "unit",
-                "price_fmt",
-                "available_qty",
-                "reorder_threshold",
-                "stock_status",
-            ]
+            ["sku", "name", "industry_name", "category", "unit", "price_fmt", "available_qty", "reorder_threshold", "stock_status"]
         ].rename(
             columns={
                 "sku": "SKU",
@@ -1208,25 +1188,24 @@ def _page_catalogue(db: DatabaseManager, industries: list[dict[str, Any]], curre
                 "category": "Category",
                 "unit": "Unit",
                 "price_fmt": "Unit Price",
-                "available_qty": "Available Stock",
-                "reorder_threshold": "Reorder Threshold",
-                "stock_status": "Stock Status",
+                "available_qty": "Stock",
+                "reorder_threshold": "Min Stock",
+                "stock_status": "Status",
             }
         ),
         use_container_width=True,
         hide_index=True,
     )
 
-    with st.expander("Safe Demo Inventory & Price Editor"):
-        st.caption("Adjust demo stock levels or unit price in SQLite for testing inventory exceptions or restocking.")
+    with st.expander("Demo Stock & Price Editor"):
         sku_map = {p["sku"]: p for p in products}
         edit_sku = st.selectbox(
-            "Select SKU to Update",
+            "Select SKU",
             options=list(sku_map.keys()),
             format_func=lambda s: f"{s} — {sku_map[s]['name']}",
         )
         chosen = sku_map[edit_sku]
-        ec1, ec2, ec3 = st.columns([1, 1, 1])
+        ec1, ec2, ec3 = st.columns(3)
         with ec1:
             new_qty = st.number_input("Available Stock", min_value=0, value=int(chosen["available_qty"]), step=1)
         with ec2:
@@ -1234,9 +1213,9 @@ def _page_catalogue(db: DatabaseManager, industries: list[dict[str, Any]], curre
         with ec3:
             st.write("")
             st.write("")
-            if st.button("Update Demo SKU", type="primary", use_container_width=True):
+            if st.button("Save SKU Changes", type="primary", use_container_width=True):
                 db.update_product_stock_and_price(edit_sku, int(new_qty), float(new_price))
-                st.success(f"Updated {edit_sku}: Stock={int(new_qty)}, Price={format_currency(new_price)}")
+                st.success(f"Updated {edit_sku}")
                 st.rerun()
 
 
@@ -1244,10 +1223,12 @@ def _page_catalogue(db: DatabaseManager, industries: list[dict[str, Any]], curre
 # PAGE E: CUSTOMERS
 # =============================================================================
 def _page_customers(db: DatabaseManager, industries: list[dict[str, Any]], current_ind: dict[str, Any]) -> None:
-    _render_header(
-        "Customers",
-        "Synthetic retail, dealer, and HoReCa customer directory linked to saved SQLite orders.",
-        current_ind["name"],
+    render_top_command_bar(
+        title="Customers",
+        subtitle="Synthetic distributor accounts linked to live SQLite order history.",
+        industry_name=current_ind["name"],
+        ai_online=is_gemini_configured(),
+        model_name=get_gemini_model(),
     )
 
     ind_map = {ind["industry_id"]: ind["name"] for ind in industries}
@@ -1265,9 +1246,9 @@ def _page_customers(db: DatabaseManager, industries: list[dict[str, Any]], curre
     with c2:
         city_filter = st.selectbox("City", options=["All", *cities])
     with c3:
-        type_filter = st.selectbox("Customer Type", options=["All", *ctypes])
+        type_filter = st.selectbox("Type", options=["All", *ctypes])
     with c4:
-        search_q = st.text_input("Search Customer", placeholder="Name, ID, contact, city...")
+        search_q = st.text_input("Search", placeholder="Name, ID, city...")
 
     customers = db.list_customers(
         industry_id=ind_filter,
@@ -1277,35 +1258,25 @@ def _page_customers(db: DatabaseManager, industries: list[dict[str, Any]], curre
     )
 
     if not customers:
-        st.info("No synthetic customers match the selected filters.")
+        st.info("No customers match.")
         return
 
     df = pd.DataFrame(customers)
     df["total_spent_fmt"] = df["total_spent"].apply(format_currency)
     st.dataframe(
         df[
-            [
-                "customer_id",
-                "business_name",
-                "contact_person",
-                "phone",
-                "city",
-                "industry_name",
-                "customer_type",
-                "order_count",
-                "total_spent_fmt",
-            ]
+            ["customer_id", "business_name", "contact_person", "phone", "city", "industry_name", "customer_type", "order_count", "total_spent_fmt"]
         ].rename(
             columns={
                 "customer_id": "Customer ID",
                 "business_name": "Business Name",
-                "contact_person": "Contact Person",
-                "phone": "Phone (Synthetic)",
+                "contact_person": "Contact",
+                "phone": "Phone (Demo)",
                 "city": "City",
                 "industry_name": "Industry",
-                "customer_type": "Customer Type",
+                "customer_type": "Type",
                 "order_count": "Orders",
-                "total_spent_fmt": "Order Value",
+                "total_spent_fmt": "Value",
             }
         ),
         use_container_width=True,
@@ -1316,42 +1287,17 @@ def _page_customers(db: DatabaseManager, industries: list[dict[str, Any]], curre
 # =============================================================================
 # PAGE F: DEMO & HELP
 # =============================================================================
-def _page_demo_help(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
-    _render_header(
-        "Demo Guide & System Architecture",
-        "Evaluator walkthrough, multilingual sample triggers, Gemini API setup, and scope limitations.",
-        current_ind["name"],
+def _page_demo_help(
+    db: DatabaseManager, current_ind: dict[str, Any], industries_map: dict[str, dict[str, Any]]
+) -> None:
+    render_top_command_bar(
+        title="Demo & Edge-Case Scenarios",
+        subtitle="Multilingual sample orders, ambiguity tests, and configuration guide.",
+        industry_name=current_ind["name"],
+        ai_online=is_gemini_configured(),
+        model_name=get_gemini_model(),
     )
 
-    g1, g2 = st.columns(2)
-    with g1:
-        st.subheader("6-Step Evaluator Walkthrough")
-        st.markdown(
-            """
-            1. **Select industry** in the sidebar (`FMCG & Grocery`, `Agriculture Inputs`, `Electrical & Hardware`, `Food & Restaurant Supply`, or `General Wholesale`).
-            2. **Record voice or enter text** on the **Create Order** page (or click any **Try a Demo** scenario below).
-            3. **Extract the order** using Gemini AI (when `GEMINI_API_KEY` is configured) or the offline **Deterministic Demo Parser**.
-            4. **Review and correct** customer ambiguities, unknown products, unit mismatches, or insufficient inventory alerts.
-            5. **Confirm** the decimal-calculated summary to save atomically to SQLite and update demo stock.
-            6. **View the saved order** on the **Dashboard** and **Orders** pages, update status, or export CSV receipts.
-            """
-        )
-
-    with g2:
-        st.subheader("Voice AI & Gemini Setup Status")
-        if is_gemini_configured():
-            st.success(f"Gemini API key detected. Voice AI (`{get_gemini_model()}`) and LLM text extraction are enabled.")
-        else:
-            st.warning("Voice AI is unavailable until an API key is configured.")
-        st.markdown(
-            """
-            - **Primary Demo Languages:** English, Telugu, and Hindi (including code-mixed Hinglish/Tenglish).
-            - **Configuration:** Set `GEMINI_API_KEY` in `.streamlit/secrets.toml` or environment variables, and optionally `GEMINI_MODEL` (default `gemini-2.5-flash`).
-            - **Security Boundary:** AI performs speech understanding and JSON extraction only. All SKU lookups, pricing, inventory checks, and SQLite transactions run deterministically in Python.
-            """
-        )
-
-    st.subheader("Launch Sample Scenarios Immediately")
     for sc in SAMPLE_SCENARIOS:
         with st.container(border=True):
             sc_c1, sc_c2 = st.columns([4, 1])
@@ -1361,16 +1307,13 @@ def _page_demo_help(db: DatabaseManager, current_ind: dict[str, Any]) -> None:
                 st.code(sc["text"], language=None)
             with sc_c2:
                 st.write("")
-                if st.button("Run in Create Order", key=f"help_run_{sc['id']}", type="primary", use_container_width=True):
-                    _queue_sample_scenario(sc, auto_parse=True, db=db)
+                if st.button("Launch", key=f"help_run_{sc['id']}", type="primary", use_container_width=True):
+                    _queue_sample_scenario(sc, auto_parse=True, db=db, industries_map=industries_map)
                     st.rerun()
 
-    st.divider()
-    st.subheader("MVP Scope & Persistence Disclaimer")
     st.info(
-        f"{DEMO_DISCLAIMER} This application uses local SQLite storage for demonstration. "
-        "When hosted on Streamlit Community Cloud ephemeral containers, SQLite data persists during active sessions "
-        "but may reset on container restarts or redeployments."
+        f"{DEMO_DISCLAIMER} Uses local SQLite storage; on Streamlit Community Cloud ephemeral containers, "
+        "newly saved orders may reset on container restarts."
     )
 
 
@@ -1378,6 +1321,7 @@ def main() -> None:
     inject_custom_css()
     db = _get_db()
     industries = db.list_industries()
+    industries_map = {ind["industry_id"]: ind for ind in industries}
     _init_session_state(industries)
     current_ind = _render_sidebar(industries)
 
@@ -1385,7 +1329,7 @@ def main() -> None:
     if page == "Dashboard":
         _page_dashboard(db, current_ind)
     elif page == "Create Order":
-        _page_create_order(db, current_ind)
+        _page_create_order(db, current_ind, industries_map)
     elif page == "Orders":
         _page_orders(db, industries, current_ind)
     elif page == "Product Catalogue":
@@ -1393,7 +1337,9 @@ def main() -> None:
     elif page == "Customers":
         _page_customers(db, industries, current_ind)
     else:
-        _page_demo_help(db, current_ind)
+        _page_demo_help(db, current_ind, industries_map)
+
+    render_demo_footer()
 
 
 if __name__ == "__main__":

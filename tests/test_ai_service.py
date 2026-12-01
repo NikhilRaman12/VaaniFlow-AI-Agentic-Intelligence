@@ -156,3 +156,25 @@ def test_mocked_gemini_handles_malformed_and_rate_limit_safely(
     )
     assert res_429.success is False
     assert res_429.error_code == "rate_limited"
+
+
+def test_generate_operations_brief_grounded_and_missing_key(
+    temp_db: DatabaseManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap = temp_db.get_dashboard_snapshot()
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    ok_off, msg_off, _ = ai_service.generate_operations_brief(snapshot=snap, scope_label="All Industries")
+    assert ok_off is False
+    assert "GEMINI_API_KEY" in msg_off
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeButValidLengthKey123456")
+
+    class _BriefModels:
+        def generate_content(self, **kwargs):
+            return SimpleNamespace(text="- Priority: 3 pending orders.\n- Risk: Restock FMCG-008.")
+
+    monkeypatch.setattr(ai_service, "_create_genai_client", lambda api_key: SimpleNamespace(models=_BriefModels()))
+    ok_on, brief, used_model = ai_service.generate_operations_brief(snapshot=snap, scope_label="All Industries")
+    assert ok_on is True
+    assert "Priority" in brief
+    assert used_model is not None

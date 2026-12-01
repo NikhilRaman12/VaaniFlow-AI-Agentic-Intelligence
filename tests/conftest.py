@@ -14,6 +14,7 @@ def temp_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DatabaseManager:
     """Provide an isolated, initialized SQLite database per test."""
     db_file = tmp_path / "test_vaaniflow.db"
     monkeypatch.setenv("VAANIFLOW_DB_PATH", str(db_file))
+    monkeypatch.setenv("VAANIFLOW_IGNORE_LOCAL_SECRETS", "1")
     db = DatabaseManager(db_path=db_file)
     db.initialize(seed_if_empty=True)
     return db

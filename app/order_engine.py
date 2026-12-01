@@ -736,3 +736,32 @@ def validate_draft_order(
     draft.warnings = warnings
     draft.is_confirmable = len(blocking_errors) == 0 and len(draft.items) > 0
     return draft
+
+
+def suggest_alternative_skus(
+    line: DraftLineItem,
+    products: list[dict[str, Any]],
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """Suggest in-stock same-category alternatives when a SKU is short or out of stock."""
+    if not line.matched_sku:
+        return []
+    needed = line.quantity or 1
+    same_cat = [
+        p
+        for p in products
+        if p["sku"] != line.matched_sku
+        and p.get("category") == line.category
+        and int(p.get("available_qty", 0)) >= needed
+    ]
+    if not same_cat:
+        same_cat = [
+            p
+            for p in products
+            if p["sku"] != line.matched_sku
+            and p.get("category") == line.category
+            and int(p.get("available_qty", 0)) > 0
+        ]
+    same_cat.sort(key=lambda p: int(p.get("available_qty", 0)), reverse=True)
+    return same_cat[:limit]
+

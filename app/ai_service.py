@@ -1,13 +1,15 @@
-"""Google Gemini AI extraction service using the official google-genai SDK.
+"""Google Gemini AI extraction & agentic operations brief service.
 
-The AI layer is strictly responsible for multilingual speech understanding and
-structured extraction into ExtractedOrderPayload. All catalogue matching,
-validation, pricing, inventory checks, and SQLite writes happen in Python.
+The AI layer is strictly responsible for multilingual speech understanding,
+structured JSON extraction into ExtractedOrderPayload, and grounded
+executive operations summaries from live SQLite snapshots. All SKU lookups,
+validation, pricing, inventory checks, and SQLite writes run in Python.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Optional
 
@@ -15,6 +17,7 @@ from pydantic import ValidationError
 
 from app.config import (
     ALLOWED_AUDIO_MIME_TYPES,
+    CURRENCY_SYMBOL,
     MAX_AUDIO_BYTES,
     MAX_TEXT_INPUT_CHARS,
     SUPPORTED_DEMO_LANGUAGES,
@@ -26,6 +29,7 @@ from app.models import AIExtractionResult, ExtractedOrderPayload
 _MAX_CONTEXT_PRODUCTS = 50
 _MAX_CONTEXT_CUSTOMERS = 30
 _REQUEST_TIMEOUT_MS = 35_000
+_FALLBACK_MODELS = ("gemini-3-flash-preview", "gemini-flash-latest", "gemini-2.5-flash")
 
 
 def normalize_audio_mime_type(mime_type: Optional[str]) -> str:
@@ -33,7 +37,7 @@ def normalize_audio_mime_type(mime_type: Optional[str]) -> str:
     if not mime_type:
         return "audio/wav"
     base = mime_type.split(";", 1)[0].strip().lower()
-    if base == "audio/x-wav" or base == "audio/wave":
+    if base in ("audio/x-wav", "audio/wave"):
         return "audio/wav"
     if base == "audio/x-m4a":
         return "audio/m4a"
@@ -137,27 +141,32 @@ def _classify_gemini_error(exc: Exception, is_audio: bool = False) -> tuple[str,
     if "api_key" in msg or "api key" in msg or "401" in msg or "403" in msg or "permission" in msg or "unauthorized" in msg:
         return (
             "invalid_api_key",
-            "Gemini API credentials appear invalid or unauthorized. Please verify GEMINI_API_KEY in Streamlit secrets or environment variables.",
+            "Gemini API credentials appear invalid or unauthorized. Please verify GEMINI_API_KEY in secrets or sidebar settings.",
         )
     if "429" in msg or "quota" in msg or "rate" in msg or "resource_exhausted" in msg:
         return (
             "rate_limited",
-            "Gemini API rate limit or quota reached. Please wait a moment and try again, or use the Deterministic Demo Parser for text orders.",
+            "Gemini API rate limit or quota reached. Please wait a moment and try again, or use the offline rule-based fallback.",
+        )
+    if "503" in msg or "unavailable" in msg or "high demand" in msg:
+        return (
+            "model_unavailable",
+            "Gemini model is temporarily busy (503). Please retry in a few seconds.",
         )
     if "timeout" in msg or "timed out" in msg or "deadline" in msg:
         return (
             "timeout",
-            "The AI request timed out. Please try again with a shorter audio clip or use text entry.",
+            "The AI request timed out. Please try again with a shorter audio clip or text entry.",
         )
     if "404" in msg or "not found" in msg or "unsupported model" in msg:
         return (
             "model_unavailable",
-            "The configured Gemini model is currently unavailable. Check GEMINI_MODEL in configuration.",
+            "The configured Gemini model is unavailable. Check GEMINI_MODEL in configuration.",
         )
     if "connection" in msg or "network" in msg or "dns" in msg or "ssl" in msg:
         return (
             "network_error",
-            "Unable to reach Gemini API due to a network issue. Check connectivity or use the offline Deterministic Demo Parser for text.",
+            "Unable to reach Gemini API due to a network issue. Check connectivity or use offline fallback.",
         )
     if is_audio:
         return (
@@ -166,18 +175,58 @@ def _classify_gemini_error(exc: Exception, is_audio: bool = False) -> tuple[str,
         )
     return (
         "ai_processing_failed",
-        "Gemini could not extract the order right now. You can retry or switch to the Deterministic Demo Parser.",
+        "Gemini could not extract the order right now. You can retry or switch to offline rule-based parsing.",
     )
 
 
 def _create_genai_client(api_key: str) -> Any:
+    """Create google-genai Client while preventing stale GOOGLE_API_KEY env overrides."""
     from google import genai
     from google.genai import types
 
-    return genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(timeout=_REQUEST_TIMEOUT_MS),
-    )
+    prev_google_key = os.environ.pop("GOOGLE_API_KEY", None)
+    try:
+        return genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=_REQUEST_TIMEOUT_MS),
+        )
+    finally:
+        if prev_google_key is not None:
+            os.environ["GOOGLE_API_KEY"] = prev_google_key
+
+
+def _candidate_models(primary: str) -> list[str]:
+    ordered = [primary]
+    for m in _FALLBACK_MODELS:
+        if m not in ordered:
+            ordered.append(m)
+    return ordered[:2]
+
+
+def _generate_with_model_fallback(
+    client: Any,
+    primary_model: str,
+    contents: Any,
+    config: Any,
+) -> tuple[Any, str]:
+    last_exc: Optional[Exception] = None
+    for model_name in _candidate_models(primary_model):
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+            return resp, model_name
+        except Exception as exc:
+            last_exc = exc
+            low = str(exc).lower()
+            # Retry once with fallback model only on transient 503 or deprecated/missing 404 model
+            if any(tok in low for tok in ("503", "unavailable", "404", "not found", "no longer available")):
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def extract_order_from_audio(
@@ -223,8 +272,9 @@ def extract_order_from_audio(
             "and extract customer_name, line items (product_query, sku_hint, quantity, unit), "
             "delivery_date_text, delivery_date_iso, delivery_instructions, and additional_notes."
         )
-        response = client.models.generate_content(
-            model=chosen_model,
+        response, used_model = _generate_with_model_fallback(
+            client=client,
+            primary_model=chosen_model,
             contents=[prompt_text, audio_part],
             config=types.GenerateContentConfig(
                 system_instruction=_SYSTEM_INSTRUCTION,
@@ -238,7 +288,7 @@ def extract_order_from_audio(
             success=True,
             mode="gemini_audio",
             payload=payload,
-            model_used=chosen_model,
+            model_used=used_model,
         )
     except Exception as exc:
         code, safe_msg = _classify_gemini_error(exc, is_audio=True)
@@ -297,8 +347,9 @@ def extract_order_from_text_with_gemini(
             f"Customer order message:\n\"\"\"\n{cleaned_text}\n\"\"\"\n\n"
             "Extract the structured order payload accurately."
         )
-        response = client.models.generate_content(
-            model=chosen_model,
+        response, used_model = _generate_with_model_fallback(
+            client=client,
+            primary_model=chosen_model,
             contents=prompt_text,
             config=types.GenerateContentConfig(
                 system_instruction=_SYSTEM_INSTRUCTION,
@@ -314,7 +365,7 @@ def extract_order_from_text_with_gemini(
             success=True,
             mode="gemini_text",
             payload=payload,
-            model_used=chosen_model,
+            model_used=used_model,
         )
     except Exception as exc:
         code, safe_msg = _classify_gemini_error(exc, is_audio=False)
@@ -325,3 +376,62 @@ def extract_order_from_text_with_gemini(
             error_message=safe_msg,
             model_used=chosen_model,
         )
+
+
+def generate_operations_brief(
+    *,
+    snapshot: dict[str, Any],
+    scope_label: str,
+    question: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> tuple[bool, str, Optional[str]]:
+    """Generate a concise executive brief grounded strictly in SQLite dashboard data.
+
+    Returns `(success, markdown_text, model_used)`.
+    """
+    api_key = get_gemini_api_key()
+    if not api_key:
+        return False, "Configure GEMINI_API_KEY to enable the AI Operations Brief.", None
+
+    chosen_model = model_name or get_gemini_model()
+    grounded_facts = {
+        "scope": scope_label,
+        "orders_created": snapshot.get("orders_created", 0),
+        "todays_orders": snapshot.get("todays_orders", 0),
+        "total_order_value": f"{CURRENCY_SYMBOL}{float(snapshot.get('total_order_value', 0.0)):,.2f}",
+        "pending_orders": snapshot.get("pending_orders", 0),
+        "products_in_catalogue": snapshot.get("products_in_catalogue", 0),
+        "status_summary": snapshot.get("status_summary", []),
+        "top_products": snapshot.get("top_products", [])[:5],
+        "inventory_alerts": snapshot.get("inventory_alerts", [])[:8],
+    }
+
+    user_ask = (question or "").strip() or (
+        "Provide 3 ultra-concise actionable bullets: "
+        "(1) Fulfillment Priority, (2) Stockout / Reorder Risk, (3) Revenue & SKU Velocity."
+    )
+    prompt = (
+        "You are VaaniFlow AI's Operations Copilot for a distributor manager.\n"
+        "Answer ONLY using the exact verified metrics JSON below. Never invent any SKU, customer, or number.\n"
+        "Keep the answer crisp, scannable, and under 80 words using bullet points.\n\n"
+        f"Verified SQLite Snapshot:\n{json.dumps(grounded_facts, default=str)}\n\n"
+        f"Request: {user_ask}"
+    )
+
+    try:
+        from google.genai import types
+
+        client = _create_genai_client(api_key)
+        response, used_model = _generate_with_model_fallback(
+            client=client,
+            primary_model=chosen_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.2, max_output_tokens=260),
+        )
+        text = (getattr(response, "text", None) or "").strip()
+        if not text:
+            return False, "AI returned an empty brief. Please retry.", used_model
+        return True, text, used_model
+    except Exception as exc:
+        _, safe_msg = _classify_gemini_error(exc, is_audio=False)
+        return False, safe_msg, chosen_model
