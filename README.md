@@ -78,8 +78,8 @@ VaaniFlow AI turns spoken or informal written orders into validated, calculation
 
 1. **Clone the repository:**
    ```bash
-   git clone https://github.com/NikhilRaman12/vaaniflow-ai.git
-   cd vaaniflow-ai
+   git clone https://github.com/NikhilRaman12/VaaniFlow-AI-Agentic-Intelligence.git
+   cd VaaniFlow-AI-Agentic-Intelligence
    ```
 
 2. **Install dependencies:**
@@ -122,7 +122,7 @@ VaaniFlow AI works immediately in Text/Sample mode without any API credentials. 
 
 1. Push this repository to GitHub (`main` branch).
 2. Open [share.streamlit.io](https://share.streamlit.io/) and click **New app**.
-3. Select repository `NikhilRaman12/vaaniflow-ai`, branch `main`, and main file path:
+3. Select repository `NikhilRaman12/VaaniFlow-AI-Agentic-Intelligence`, branch `main`, and main file path:
    ```
    streamlit_app.py
    ```
